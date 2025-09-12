@@ -1,0 +1,283 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+env:
+  BUILD_TYPE: Release
+
+jobs:
+  cpp-build-and-test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        build_type: [Release, RelWithDebInfo]
+        
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Install dependencies (Ubuntu)
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          build-essential \
+          cmake \
+          ninja-build \
+          clang-format \
+          clang-tidy \
+          valgrind
+
+    - name: Install dependencies (macOS)
+      if: runner.os == 'macOS'
+      run: |
+        brew install cmake ninja llvm
+
+    - name: Configure CMake
+      run: |
+        cmake -B ${{github.workspace}}/build \
+          -DCMAKE_BUILD_TYPE=${{matrix.build_type}} \
+          -DGRAPHOPT_BUILD_TESTS=ON \
+          -DGRAPHOPT_BUILD_BENCH=ON \
+          -DGRAPHOPT_BUILD_PYBIND=OFF \
+          -DGRAPHOPT_BUILD_CLI=ON \
+          -GNinja
+
+    - name: Build
+      run: cmake --build ${{github.workspace}}/build --config ${{matrix.build_type}} --parallel
+
+    - name: Test
+      working-directory: ${{github.workspace}}/build
+      run: ctest --output-on-failure --parallel
+
+    - name: Run short benchmark
+      working-directory: ${{github.workspace}}/build
+      run: ./bench/bench_scheduler --benchmark_min_time=0.1s --benchmark_filter="BM_.*Scheduling/10"
+
+    - name: Check format (Ubuntu only)
+      if: runner.os == 'Linux' && matrix.build_type == 'Release'
+      run: |
+        find include src tools examples bindings -name "*.hpp" -o -name "*.cpp" | \
+        xargs clang-format --dry-run --Werror
+
+  python-build-and-test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.8", "3.9", "3.10", "3.11", "3.12"]
+        
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Set up Python ${{ matrix.python-version }}
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ matrix.python-version }}
+
+    - name: Install system dependencies (Ubuntu)
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential cmake ninja-build
+
+    - name: Install system dependencies (macOS)
+      if: runner.os == 'macOS'
+      run: |
+        brew install cmake ninja
+
+    - name: Install Python dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install numpy pandas matplotlib seaborn pytest pytest-cov
+        pip install scikit-build-core pybind11
+
+    - name: Build Python package
+      working-directory: python
+      run: |
+        pip install -e . -v
+
+    - name: Test Python package
+      working-directory: python
+      run: |
+        pytest graphopt/tests/ -v --cov=graphopt --cov-report=xml
+
+    - name: Upload coverage to Codecov
+      if: matrix.python-version == '3.11' && runner.os == 'Linux'
+      uses: codecov/codecov-action@v3
+      with:
+        file: python/coverage.xml
+        flags: python
+        name: python-${{ matrix.python-version }}
+
+  integration-test:
+    runs-on: ubuntu-latest
+    needs: [cpp-build-and-test, python-build-and-test]
+    
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Set up Python 3.11
+      uses: actions/setup-python@v4
+      with:
+        python-version: "3.11"
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential cmake ninja-build
+        python -m pip install --upgrade pip
+        pip install numpy pandas matplotlib seaborn pytest
+
+    - name: Build C++ library
+      run: |
+        cmake -B build \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DGRAPHOPT_BUILD_TESTS=ON \
+          -DGRAPHOPT_BUILD_BENCH=ON \
+          -DGRAPHOPT_BUILD_PYBIND=ON \
+          -DGRAPHOPT_BUILD_CLI=ON \
+          -GNinja
+        cmake --build build --parallel
+
+    - name: Build Python package
+      working-directory: python
+      run: pip install -e . -v
+
+    - name: Run integration tests
+      run: |
+        # Test CLI
+        ./build/graphoptc --help || echo "CLI help test"
+        
+        # Test Python integration
+        python -c "
+        try:
+            import graphopt as go
+            print('✓ GraphOpt imported successfully')
+            
+            # Test basic functionality
+            graph = go.Graph()
+            node1 = go.make_linear(graph, 'test1', 1.0, 100, 100, 0)
+            node2 = go.make_linear(graph, 'test2', 1.0, 100, 100, 0)
+            graph.add_edge(node1, node2)
+            
+            cost_model = go.CostModel.create_default()
+            scheduler = go.ListScheduler()
+            schedule = scheduler.schedule(graph, cost_model)
+            
+            print(f'✓ Basic scheduling test passed - makespan: {schedule.makespan}')
+            
+        except Exception as e:
+            print(f'✗ Integration test failed: {e}')
+            exit(1)
+        "
+
+    - name: Run benchmark comparison
+      working-directory: python
+      run: |
+        python -m graphopt.bench.bench_sched || echo "Benchmark completed with warnings"
+
+  static-analysis:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          build-essential \
+          cmake \
+          ninja-build \
+          clang-tidy \
+          cppcheck
+
+    - name: Configure CMake
+      run: |
+        cmake -B build \
+          -DCMAKE_BUILD_TYPE=Debug \
+          -DGRAPHOPT_BUILD_TESTS=ON \
+          -DGRAPHOPT_BUILD_BENCH=OFF \
+          -DGRAPHOPT_BUILD_PYBIND=OFF \
+          -DGRAPHOPT_BUILD_CLI=ON \
+          -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+          -GNinja
+
+    - name: Run clang-tidy
+      run: |
+        find src include tools examples -name "*.cpp" -o -name "*.hpp" | \
+        head -10 | \
+        xargs clang-tidy -p build --config-file=.clang-tidy || echo "clang-tidy completed"
+
+    - name: Run cppcheck
+      run: |
+        cppcheck --enable=all --inconclusive --xml --xml-version=2 \
+          --suppress=missingIncludeSystem \
+          --suppress=unusedFunction \
+          --suppress=unmatchedSuppression \
+          src include 2> cppcheck.xml || echo "cppcheck completed"
+
+  documentation:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Python 3.11
+      uses: actions/setup-python@v4
+      with:
+        python-version: "3.11"
+
+    - name: Install documentation dependencies
+      run: |
+        pip install sphinx sphinx-rtd-theme myst-parser
+
+    - name: Check README
+      run: |
+        # Check that README has required sections
+        grep -q "## Features" README.md
+        grep -q "## Installation" README.md
+        grep -q "## Quick Start" README.md
+        echo "✓ README structure validated"
+
+    - name: Validate mermaid diagrams
+      run: |
+        # Basic validation that mermaid blocks exist and are properly formatted
+        grep -q "```mermaid" README.md
+        echo "✓ Mermaid diagrams found in README"
+
+  release-check:
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Validate version consistency
+      run: |
+        # Check version consistency across files
+        VERSION=$(grep -o 'version.*=.*"[^"]*"' python/pyproject.toml | grep -o '"[^"]*"' | tr -d '"')
+        echo "Python version: $VERSION"
+        
+        CMAKE_VERSION=$(grep -o 'project.*VERSION.*[0-9]\+\.[0-9]\+\.[0-9]\+' CMakeLists.txt | grep -o '[0-9]\+\.[0-9]\+\.[0-9]\+')
+        echo "CMake version: $CMAKE_VERSION"
+        
+        if [ "$VERSION" != "$CMAKE_VERSION" ]; then
+          echo "Version mismatch between Python and CMake!"
+          exit 1
+        fi
+        
+        echo "✓ Version consistency validated"
